@@ -1,0 +1,113 @@
+用传统程序先做压缩和筛选，再让模型只处理最难的那一小段。
+
+这条路对你现在这个项目尤其合适，因为你真正想解决的不是“没有任何办法取到页面”，而是“规则会越来越多、越来越脆”。所以 API 最适合拿来做：
+
+页面类型判断
+候选商品卡片去噪
+模糊字段判定
+失败样本的兜底抽取
+
+而不是取代整个抓取流程。
+
+从成本上看，这样做也更合理。OpenAI 官方文档显示，API 按 token 计费；不同模型价格差很多，而且 Prompt Caching 会自动对重复 prompt 降低输入成本，官方说可把输入 token 成本最多降到 90%。
+Responses API 还支持 Structured Outputs，可以让模型按你给的 JSON Schema 返回结果，这对抽取任务很适合。
+
+所以我的判断是：
+
+这个 plan 好，但要做成“hybrid pipeline”，不要做成“LLM-first pipeline”。
+
+我建议你这样设计。
+
+首先，非模型层先做完 80% 的事：
+
+用 requests 或 Playwright 拿 HTML
+去掉 script、style、导航、footer、评论区这类明显无关内容
+先用程序找候选 product containers
+每个 candidate 只保留少量字段，例如：
+截断后的纯文本
+链接
+data-asin
+附近的价格样式字符串
+少量 DOM 结构线索
+
+这样你传给模型的，不是整页 300KB HTML，而是 5 到 20 个“小候选块”。
+
+然后，只让模型做判定题，不做开放题。
+比如不要问：
+
+“请从这页 Amazon HTML 中提取所有商品。”
+
+而是问：
+
+“下面这个候选块是不是商品卡片？如果是，输出 asin/title/price/url；如果不是，返回 is_product=false。”
+
+这种问法更省 token，也更稳。
+
+再然后，一定要用 Structured Outputs。
+OpenAI 官方文档说明，Structured Outputs 可以约束输出符合你提供的 JSON Schema。对你这种 extractor 来说，这比自由文本返回好很多。
+
+例如你只让它返回：
+
+{
+  "is_product": true,
+  "asin": "string|null",
+  "title": "string|null",
+  "price": "string|null",
+  "url": "string|null",
+  "confidence": 0.0
+}
+
+这样你后面程序处理会轻很多。
+
+如果你很在意 token，我会给你几个非常实际的建议。
+
+第一，模型分层。
+便宜模型做主流程，贵模型只处理失败样本。
+OpenAI 官方价格页显示，不同模型的输入和输出价格差异很大，像 mini / nano 会便宜很多。
+所以很自然的做法是：
+
+默认用便宜模型判断 candidate
+只有当置信度低、字段冲突、价格格式异常时，再升级到更强模型
+
+第二，尽量减少输出 token。
+你这个任务不是生成文章，所以不要让模型解释原因。
+只返回结构化字段，甚至只返回布尔值和短字符串。
+因为输出 token 往往比输入更贵。
+
+第三，复用固定 prompt。
+你的 system prompt 和 schema 应该尽量固定，这样更容易吃到 Prompt Caching。OpenAI 官方文档说明 Prompt Caching 是自动生效的。
+
+第四，不要把完整 HTML 发进去。
+先转成压缩后的候选文本。
+例如保留：
+
+节点文本
+前 3 个链接
+前 2 个价格候选
+ASIN
+图片 alt
+节点路径摘要
+
+这通常已经够模型判断了。
+
+第五，先做 hard filter，再调模型。
+比如这些可以直接程序里处理掉：
+
+没有链接也没有 ASIN 的块
+文本太短的块
+明显是 sponsored banner / navigation 的块
+没有任何货币格式字符串、也没有商品语义的块
+
+这样 LLM 调用次数会少很多。
+
+如果你问我“这个 plan 值不值得”，我的答案是：
+
+值得，但只在你把它当成“薄薄一层智能判定”时才值得。
+如果你想把它当作主 parser，token 会涨得很快，而且调试也会更痛苦。
+
+我更推荐的最终形态是：
+
+Rule-first, LLM-assisted
+
+规则负责抓页面、切块、初筛、校验
+LLM 负责模糊判定和兜底抽取
